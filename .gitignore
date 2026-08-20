@@ -1,0 +1,13 @@
+# Credentials - never commit
+.env
+
+# Contact data exports and generated output - never commit
+*.csv
+output/
+output_*/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
