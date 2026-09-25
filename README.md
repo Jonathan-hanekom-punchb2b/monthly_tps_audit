@@ -110,9 +110,9 @@ changed appear in the file, so nothing unchanged gets pushed.
 python tps_audit.py [options]
 
   --input PATH             Source CSV (default: workflow-status-all-clients.csv)
-  --mode all|stale         all (default): screen every row.
-                           stale: only rows last checked more than --days ago, or never.
-  --days N                 Staleness window for --mode stale (default: 28)
+  --mode all               all (default): screen every row.
+                           stale is temporarily disabled; see "Why stale mode is disabled".
+  --days N                 Staleness window for --mode stale (unused while it is disabled)
   --limit-rows N           Process only the first N rows, for validation runs
   --out-dir DIR            Where to write output (default: output)
   --screen b|t|c           b = TPS and CTPS (default), t = TPS only, c = CTPS only
@@ -185,17 +185,22 @@ call redacts a working number. That is what the rollback file is for. A useful c
 August 2026 run, 75 of 1,528 recovered numbers came back TPS-registered, a 4.9% hit rate consistent
 with genuine UK mobiles. Random US numbers would not match the UK register at that rate.
 
-### Why `all` is the default
+### Why stale mode is disabled
 
-`stale` mode exists for the original brief: skip anything checked in the last 28 days. In practice it misses
-records. On the August 2026 run, rows HubSpot claimed were checked within the last 28 days still turned up
-registered numbers at a **1.9%** rate, against **0.065%** for genuinely stale rows. It should run the other way
-round, since stale numbers have had far longer to register, so something is writing a check date onto records
-that were never screened. Until that's traced, screen everything.
+`stale` mode exists for the original brief: skip anything checked in the last 28 days. It is switched off for
+now, and `--mode stale` exits with an error, because it trusts `Last TPS Checked` and that date is not reliable.
 
-That advice was written when credits were free. From 1 September 2026 they are billed, so `stale` becomes worth
-revisiting. Trace the bad check dates first: the August 2026 sweep below is a known contributor, but it does not
-explain the rates measured before it.
+- On the August 2026 run, rows HubSpot claimed were checked within the last 28 days still turned up registered
+  numbers at a **1.9%** rate, against **0.065%** for genuinely stale rows.
+- On the September 2026 run, 21,550 rows carried a `Last TPS Checked` date between 2 and 17 September, all at
+  `13:00`, although this script did not run in that window. Those rows came back **8.3%** registered and
+  held 676 of the month's 720 new registrations. Rows this script checked on 28 August came back 0.08%.
+  A stale run the same day found 2 registrations; the full run found 720.
+- `is_stale()` treats a row as stale only when it was checked *more than* `--days` ago, so on a 28-day cycle
+  rows checked exactly 28 days earlier are skipped until the following run.
+
+Re-enable it once the process writing those September dates has been found and stopped, and the cut-off
+comparison has been fixed with some headroom (e.g. `--days 21`). Until then, screen everything.
 
 ## Output
 
@@ -213,8 +218,13 @@ Everything is written to `output/`. All but the cache are stamped with the run t
 
 - **Credits.** TPS and CTPS together cost 2 credits per number, so a full run is roughly 103,000 credits. The
   report records the figure every run. From 1 September 2026 Selectabase charges a royalty per check, so that
-  number is now a cost, not just a statistic. Numbers answered from the cache don't count towards it. Consider
-  `--mode stale` with a wide `--days` window, or `--screen t`, if the monthly bill needs bringing down.
+  number is now a cost, not just a statistic. Numbers answered from the cache don't count towards it. The
+  "credits remaining" figure the API returns stayed at 1,000,000 across September's runs, so don't reconcile
+  billing from it.
+- **`+44 (0)` numbers.** Values written with a trunk zero after the country code, `+44 (0)20 7946 0123` or
+  `+44 0121 321 3055`, have that zero dropped before screening. Before September 2026 they were mangled into
+  `00…` strings and screened as the wrong number while their rows still got a check date; 301 cells in the
+  September export were affected. Anything that still normalises to `00…` is treated as non-UK format.
 - **Idempotent.** Re-running over an already-processed file is safe. Cells starting with `TPS` are skipped and
   tokens are never duplicated in TPS Registered.
 - **`Last TPS Checked` is a date-only HubSpot property.** The time component you see in exports (`00:00`,
@@ -234,8 +244,8 @@ Everything is written to `output/`. All but the cache are stamped with the run t
 - **August 2026 was a deliberate exception.** Selectabase began charging a per-check royalty from 1 September
   2026, so the final run under the unlimited agreement was done with `--stamp-all-with-phone` to reset
   `Last TPS Checked` across every contact holding a phone number. That means some records carry an August 2026
-  check date for a number the API never saw. Read the paragraph above about `stale` mode with that in mind: it
-  is a known, one-off cause, not the underlying bug that paragraph describes.
+  check date for a number the API never saw. It is a known, one-off cause, and a second reason stale mode stays
+  off: see "Why stale mode is disabled".
 - **Never commit the export CSV.** It's contact data. `*.csv` and `output/` are gitignored.
 
 ## API reference

@@ -84,16 +84,31 @@ def normalise_uk_number(raw):
 
     compact = value.replace(" ", "")
     if compact.startswith("+44") or digits.startswith("0044"):
-        national = "0" + digits[digits.index("44") + 2:]
+        national = "0" + _drop_trunk_zero(digits[digits.index("44") + 2:])
     elif value.startswith("0") and not digits.startswith("00"):
         national = digits
     elif digits.startswith("44") and len(digits) >= 11 and not value.startswith("+"):
-        national = "0" + digits[2:]
+        national = "0" + _drop_trunk_zero(digits[2:])
     else:
+        return None
+
+    # A UK national number never starts 00; anything that does is malformed and
+    # would otherwise be screened as the wrong number.
+    if national.startswith("00"):
         return None
 
     national = national[:11]
     return national if len(national) in (10, 11) else None
+
+
+def _drop_trunk_zero(rest):
+    """Drop the trunk 0 written after a country code: +44 (0)20 / +44 020 -> 20."""
+    rest = rest.lstrip()
+    if rest.startswith("(0)"):
+        return rest[3:].lstrip()
+    if rest.startswith("0"):
+        return rest[1:].lstrip()
+    return rest
 
 
 def redaction_token(raw):
@@ -104,11 +119,11 @@ def redaction_token(raw):
     """
     value = (raw or "").strip()
     if value.startswith("+44"):
-        value = "0" + value[3:].lstrip()
+        value = "0" + _drop_trunk_zero(value[3:])
     elif value.startswith("0044"):
-        value = "0" + value[4:].lstrip()
+        value = "0" + _drop_trunk_zero(value[4:])
     elif value.startswith("44") and len(re.sub(r"\D", "", value)) >= 11:
-        value = "0" + value[2:].lstrip()
+        value = "0" + _drop_trunk_zero(value[2:])
     return "TPS" + value
 
 
@@ -356,8 +371,7 @@ def main():
     parser = argparse.ArgumentParser(description="Monthly TPS/CTPS audit against the Selectabase API.")
     parser.add_argument("--input", default="workflow-status-all-clients.csv")
     parser.add_argument("--mode", choices=["all", "stale"], default="all",
-                        help="all (default): screen every row. stale: only rows last checked more "
-                             "than --days ago, or never.")
+                        help="all (default): screen every row. stale: temporarily disabled.")
     parser.add_argument("--days", type=int, default=28)
     parser.add_argument("--limit-rows", type=int, default=None,
                         help="Process only the first N data rows (validation run).")
@@ -377,6 +391,13 @@ def main():
     parser.add_argument("--cache-max-age-hours", type=float, default=24.0,
                         help="Ignore a cache older than this (default: 24).")
     args = parser.parse_args()
+
+    # Temporarily disabled. Stale mode trusts Last TPS Checked, and in September 2026
+    # something outside this script stamped ~21,500 rows that were never screened.
+    # It also skips rows checked exactly --days ago. Re-enable once both are fixed.
+    if args.mode == "stale":
+        sys.exit("--mode stale is temporarily disabled: Last TPS Checked cannot be trusted yet. "
+                 "Run with --mode all (the default). See README, 'Why stale mode is disabled'.")
 
     input_path = os.path.abspath(args.input)
     env_path = os.path.join(os.path.dirname(input_path), ".env")
