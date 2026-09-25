@@ -8,6 +8,7 @@ changed, plus a per-number audit CSV and a markdown report.
 
 import argparse
 import csv
+import json
 import os
 import re
 import sys
@@ -21,12 +22,18 @@ BATCH_URL = "https://www.selectabase.co.uk/api/v1/batchtps"
 BATCH_SIZE = 1000
 BATCH_PAUSE_SECONDS = 1
 MAX_ATTEMPTS = 3
+RETRY_PASS_PAUSE_SECONDS = 10
 
 PHONE_COLUMNS = ["Mobile Phone Number", "Phone Number", "DDI Phone Number"]
 TPS_COLUMN = "TPS Registered"
 DATE_COLUMN = "Last TPS Checked"
 ID_COLUMN = "Record ID"
 EXPORT_COLUMNS = [ID_COLUMN] + PHONE_COLUMNS + [TPS_COLUMN, DATE_COLUMN]
+
+# Present in the export but not required, and never written to the import file.
+# Used only to make the unmatched-value dump and the report readable by a human.
+CONTEXT_COLUMNS = ["Name", "Email", "Client"]
+CLIENT_COLUMN = "Client"
 
 REDACTED_PLACEHOLDER = "TPS - REDACTED"
 TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M"
@@ -117,6 +124,54 @@ def is_stale(row, cutoff_date):
     return checked < cutoff_date
 
 
+def load_cache(path, screen, max_age_hours):
+    """Return (verdicts, note) from a previous run of the same screen type.
+
+    Returns an empty dict whenever the cache cannot be trusted, so a file left
+    over from a previous month can never leak into a fresh audit.
+    """
+    if not path or not os.path.exists(path):
+        return {}, "no cache file"
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except Exception as exc:
+        return {}, "unreadable ({}), ignored".format(type(exc).__name__)
+
+    if data.get("screen") != screen:
+        return {}, "screen was '{}', now '{}', ignored".format(data.get("screen"), screen)
+
+    try:
+        age_hours = (datetime.now() - datetime.fromisoformat(data.get("written", ""))).total_seconds() / 3600.0
+    except (TypeError, ValueError):
+        return {}, "unparseable timestamp, ignored"
+
+    if age_hours > max_age_hours:
+        return {}, "{:.1f}h old, past --cache-max-age-hours, ignored".format(age_hours)
+
+    verdicts = {}
+    for number, verdict in (data.get("verdicts") or {}).items():
+        verdicts[str(number)] = {
+            "tps": bool(verdict.get("tps")),
+            "ctps": bool(verdict.get("ctps")),
+            "checked": bool(verdict.get("checked", True)),
+        }
+    return verdicts, "{:,} numbers, {:.1f}h old".format(len(verdicts), age_hours)
+
+
+def save_cache(path, screen, verdicts):
+    """Write the verdict cache atomically so a kill mid-write cannot corrupt it."""
+    payload = {
+        "screen": screen,
+        "written": datetime.now().isoformat(timespec="seconds"),
+        "verdicts": verdicts,
+    }
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    os.replace(tmp_path, path)
+
+
 def screen_batch(session, username, api_key, numbers, screen):
     """POST one batch. Returns (results, credits, error) - error None on success."""
     payload = {
@@ -147,6 +202,41 @@ def screen_batch(session, username, api_key, numbers, screen):
     return [], None, last_error
 
 
+def process_batches(session, username, api_key, screen, indexed_batches, total_batches,
+                    verdicts, cache_path):
+    """Screen a list of (batch_number, numbers) pairs, folding results into verdicts.
+
+    Returns (failures, credits_remaining). The cache is rewritten after every
+    successful batch so an interrupted run can resume where it stopped.
+    """
+    failures = []
+    credits_remaining = None
+
+    for position, (number, batch) in enumerate(indexed_batches, start=1):
+        results, credits, error = screen_batch(session, username, api_key, batch, screen)
+        if error:
+            failures.append({"batch": number, "size": len(batch), "error": error})
+            print("  batch {}/{}: FAILED - {}".format(number, total_batches, error))
+        else:
+            for item in results:
+                verdicts[str(item.get("number"))] = {
+                    "tps": bool(item.get("tps")),
+                    "ctps": bool(item.get("ctps")),
+                    "checked": bool(item.get("checked", True)),
+                }
+            if credits is not None:
+                credits_remaining = credits
+            if cache_path:
+                save_cache(cache_path, screen, verdicts)
+            print("  batch {}/{}: {} results, credits remaining: {}".format(
+                number, total_batches, len(results), credits))
+
+        if position < len(indexed_batches):
+            time.sleep(BATCH_PAUSE_SECONDS)
+
+    return failures, credits_remaining
+
+
 def write_report(path, ctx):
     lines = []
     add = lines.append
@@ -161,6 +251,9 @@ def write_report(path, ctx):
     add(mode_line)
     screen_label = {"b": "TPS and CTPS", "t": "TPS only", "c": "CTPS only"}[ctx["screen"]]
     add("**Screen:** `" + ctx["screen"] + "` (" + screen_label + ")")
+    add("**Date stamping:** " + ("every row holding a phone value (`--stamp-all-with-phone`)"
+                                 if ctx["stamp_all"] else "rows with a live API verdict only"))
+    add("**Cache:** " + ctx["cache_note"])
     if ctx["is_sample"]:
         add("**Sample run:** first {:,} rows only".format(ctx["rows_considered"]))
     add("")
@@ -171,7 +264,11 @@ def write_report(path, ctx):
     add("| Records exported from HubSpot (rows in source CSV) | {:,} |".format(ctx["total_source_rows"]))
     add("| Rows considered this run | {:,} |".format(ctx["rows_considered"]))
     add("| Rows selected by mode | {:,} |".format(ctx["selected"]))
+    add("| Rows with at least one phone value | {:,} |".format(ctx["rows_with_phone"]))
+    add("| - distinct Record IDs among them | {:,} |".format(ctx["phone_record_ids"]))
     add("| Unique UK phone numbers screened | {:,} |".format(ctx["unique_numbers"]))
+    add("| - answered from cache | {:,} |".format(ctx["cache_hits"]))
+    add("| - sent to the API | {:,} |".format(ctx["sent_to_api"]))
     add("| API batch calls | {} |".format(ctx["batch_count"]))
     add("| **Credits used** | **{:,}** |".format(ctx["credits_used"]))
     add("| Credits remaining (per API) | {} |".format(
@@ -189,7 +286,26 @@ def write_report(path, ctx):
     add("| Numbers not checked by the API | {:,} |".format(ctx["unchecked"]))
     add("| Phone cells redacted | {:,} |".format(ctx["redacted_cells"]))
     add("| Rows with at least one redaction | {:,} |".format(ctx["redacted_rows"]))
+    add("")
+    add("## Date stamping")
+    add("")
+    add("| Metric | Count |")
+    add("|---|---|")
+    add("| Rows stamped with a new check date | {:,} |".format(ctx["rows_stamped"]))
+    add("| - of those, stamped without a live API verdict | {:,} |".format(ctx["stamped_without_verdict"]))
+    add("| Rows held back because their batch failed | {:,} |".format(ctx["rows_excluded_failed"]))
+    add("| Duplicate Record ID rows collapsed in the import file | {:,} |".format(ctx["duplicates_collapsed"]))
     add("| **Rows exported for HubSpot import** | **{:,}** |".format(ctx["exported_rows"]))
+    if ctx["stamp_all"]:
+        add("")
+        add("`--stamp-all-with-phone` records a check date on rows the API never screened "
+            "(non-UK formats, cells already redacted). This is deliberate for this run. Rows whose "
+            "numbers sat in a failed batch are still held back.")
+    if ctx["duplicate_conflicts"]:
+        add("")
+        add("**Warning:** {} Record ID(s) appeared more than once with differing values in the "
+            "exported columns. The last occurrence was kept. Check these before importing: {}".format(
+                len(ctx["duplicate_conflicts"]), ", ".join(ctx["duplicate_conflicts"][:20])))
     add("")
     add("## Skipped")
     add("")
@@ -198,11 +314,26 @@ def write_report(path, ctx):
     add("| Non-UK phone values skipped | {:,} |".format(ctx["skipped_non_uk"]))
     add("| Cells already redacted in a previous run | {:,} |".format(ctx["skipped_already_redacted"]))
     add("| Failed batches | {} |".format(len(ctx["failed_batches"])))
+
+    if ctx["client_stats"]:
+        add("")
+        add("## By client")
+        add("")
+        add("| Client | Rows with a phone value | Rows stamped | Rows redacted | Values not screened |")
+        add("|---|---|---|---|---|")
+        for client in sorted(ctx["client_stats"]):
+            stats = ctx["client_stats"][client]
+            add("| {} | {:,} | {:,} | {:,} | {:,} |".format(
+                client or "(blank)", stats["rows"], stats["stamped"],
+                stats["redacted"], stats["unmatched"]))
+
     add("")
     add("## Output files")
     add("")
     add("- `" + ctx["import_name"] + "` - import to HubSpot keyed on `Record ID`")
     add("- `" + ctx["audit_name"] + "` - per-number screening results")
+    if ctx["unmatched_name"]:
+        add("- `" + ctx["unmatched_name"] + "` - phone values that were not screened, for review")
     add("- `" + ctx["report_name"] + "` - this report")
     add("")
     add("Run time: {:.1f}s".format(ctx["duration"]))
@@ -210,6 +341,9 @@ def write_report(path, ctx):
     if ctx["failed_batches"]:
         add("")
         add("## Failed batches")
+        add("")
+        add("These still failed after an automatic retry pass, and the script exited non-zero. "
+            "Their rows were left out of the import rather than given a misleading check date.")
         add("")
         for failure in ctx["failed_batches"]:
             add("- Batch {} ({} numbers): {}".format(failure["batch"], failure["size"], failure["error"]))
@@ -229,6 +363,19 @@ def main():
                         help="Process only the first N data rows (validation run).")
     parser.add_argument("--out-dir", default="output")
     parser.add_argument("--screen", default="b", choices=["b", "t", "c"])
+    parser.add_argument("--stamp-all-with-phone", action="store_true",
+                        help="Stamp Last TPS Checked on every row holding a phone value, including "
+                             "non-UK formats and cells already redacted. Rows whose numbers sat in "
+                             "a failed batch are still held back.")
+    parser.add_argument("--cache", default=None,
+                        help="Verdict cache path (default: <out-dir>/verdict_cache.json). Lets an "
+                             "interrupted run resume without re-spending credits.")
+    parser.add_argument("--ignore-cache", action="store_true",
+                        help="Do not read the cache. It is still written.")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="Do not read or write the cache at all.")
+    parser.add_argument("--cache-max-age-hours", type=float, default=24.0,
+                        help="Ignore a cache older than this (default: 24).")
     args = parser.parse_args()
 
     input_path = os.path.abspath(args.input)
@@ -242,6 +389,7 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
 
     cutoff_date = (run_started - timedelta(days=args.days)).date()
+    cache_path = None if args.no_cache else (args.cache or os.path.join(args.out_dir, "verdict_cache.json"))
 
     # ---------------------------------------------------------------- read
     with open(input_path, newline="", encoding="utf-8-sig") as handle:
@@ -252,6 +400,7 @@ def main():
             sys.exit("Input is missing required columns: " + ", ".join(missing))
         rows = list(reader)
 
+    context_columns = [c for c in CONTEXT_COLUMNS if c in source_fields]
     total_source_rows = len(rows)
     if args.limit_rows:
         rows = rows[:args.limit_rows]
@@ -262,6 +411,8 @@ def main():
 
     # ---------------------------------------------------- collect numbers
     number_index = defaultdict(list)  # number -> [(row_index, column)]
+    rows_with_phone = set()
+    unmatched = []  # (row_index, column, raw value, reason)
     skipped_non_uk = 0
     skipped_already_redacted = 0
 
@@ -271,17 +422,31 @@ def main():
             value = (row.get(column) or "").strip()
             if not value:
                 continue
+            rows_with_phone.add(i)
             if value.upper().startswith("TPS"):
                 skipped_already_redacted += 1
+                unmatched.append((i, column, value, "already redacted"))
                 continue
             number = normalise_uk_number(value)
             if number is None:
                 skipped_non_uk += 1
+                unmatched.append((i, column, value, "non-UK format"))
                 continue
             number_index[number].append((i, column))
 
     unique_numbers = sorted(number_index)
-    batches = [unique_numbers[i:i + BATCH_SIZE] for i in range(0, len(unique_numbers), BATCH_SIZE)]
+
+    # --------------------------------------------------------------- cache
+    if cache_path and not args.ignore_cache:
+        cached, cache_note = load_cache(cache_path, args.screen, args.cache_max_age_hours)
+    elif cache_path:
+        cached, cache_note = {}, "read disabled (--ignore-cache), still written"
+    else:
+        cached, cache_note = {}, "disabled (--no-cache)"
+
+    verdicts = {n: cached[n] for n in unique_numbers if n in cached}
+    to_screen = [n for n in unique_numbers if n not in verdicts]
+    batches = [to_screen[i:i + BATCH_SIZE] for i in range(0, len(to_screen), BATCH_SIZE)]
     credits_per_number = 2 if args.screen == "b" else 1
 
     print("Source rows: {:,}".format(total_source_rows))
@@ -289,34 +454,33 @@ def main():
         print("Limited to first {:,} rows".format(len(rows)))
     print("Mode: " + args.mode + (" (cutoff {})".format(cutoff_date) if args.mode == "stale" else ""))
     print("Rows selected: {:,}".format(len(selected)))
-    print("Unique UK numbers: {:,} in {} batch(es)".format(len(unique_numbers), len(batches)))
-    print("Estimated credits: {:,}".format(len(unique_numbers) * credits_per_number))
+    print("Rows with a phone value: {:,}".format(len(rows_with_phone)))
+    print("Date stamping: " + ("every row with a phone value" if args.stamp_all_with_phone
+                               else "rows with a live API verdict only"))
+    print("Cache: " + cache_note)
+    print("Unique UK numbers: {:,} ({:,} cached, {:,} to screen in {} batch(es))".format(
+        len(unique_numbers), len(verdicts), len(to_screen), len(batches)))
+    print("Estimated credits: {:,}".format(len(to_screen) * credits_per_number))
 
     # -------------------------------------------------------------- screen
-    verdicts = {}
-    failed_batches = []
-    credits_remaining = None
     session = requests.Session()
+    indexed_batches = list(enumerate(batches, start=1))
+    failed_batches, credits_remaining = process_batches(
+        session, username, api_key, args.screen, indexed_batches, len(batches), verdicts, cache_path)
 
-    for n, batch in enumerate(batches, start=1):
-        results, credits, error = screen_batch(session, username, api_key, batch, args.screen)
-        if error:
-            failed_batches.append({"batch": n, "size": len(batch), "error": error})
-            print("  batch {}/{}: FAILED - {}".format(n, len(batches), error))
-        else:
-            for item in results:
-                verdicts[str(item.get("number"))] = {
-                    "tps": bool(item.get("tps")),
-                    "ctps": bool(item.get("ctps")),
-                    "checked": bool(item.get("checked", True)),
-                }
-            if credits is not None:
-                credits_remaining = credits
-            print("  batch {}/{}: {} results, credits remaining: {}".format(
-                n, len(batches), len(results), credits))
+    if failed_batches:
+        print("Retrying {} failed batch(es) in {}s...".format(len(failed_batches), RETRY_PASS_PAUSE_SECONDS))
+        time.sleep(RETRY_PASS_PAUSE_SECONDS)
+        retry_batches = [(f["batch"], batches[f["batch"] - 1]) for f in failed_batches]
+        failed_batches, retry_credits = process_batches(
+            session, username, api_key, args.screen, retry_batches, len(batches), verdicts, cache_path)
+        if retry_credits is not None:
+            credits_remaining = retry_credits
 
-        if n < len(batches):
-            time.sleep(BATCH_PAUSE_SECONDS)
+    failed_numbers = set()
+    for failure in failed_batches:
+        failed_numbers.update(batches[failure["batch"] - 1])
+    failed_rows = {i for n in failed_numbers for i, _ in number_index.get(n, [])}
 
     # --------------------------------------------------------------- apply
     screened_rows = set()
@@ -360,10 +524,54 @@ def main():
             redacted_cells += 1
             redacted_rows.add(row_index)
 
-    for row_index in screened_rows:
+    # ----------------------------------------------------------- date stamp
+    # A failed batch must never produce a check date, whatever the stamping mode.
+    if args.stamp_all_with_phone:
+        stamp_rows = rows_with_phone - failed_rows
+    else:
+        stamp_rows = set(screened_rows)
+
+    for row_index in stamp_rows:
         rows[row_index][DATE_COLUMN] = timestamp
 
-    export_indexes = sorted(screened_rows)
+    # Rows carrying a redaction are exported even if they were held back from
+    # stamping, so the redaction still reaches HubSpot.
+    changed_rows = stamp_rows | redacted_rows
+    stamped_without_verdict = len(stamp_rows - screened_rows)
+    rows_excluded_failed = len(rows_with_phone & failed_rows) if args.stamp_all_with_phone else 0
+
+    # ------------------------------------------------- dedupe by Record ID
+    by_record_id = {}
+    duplicate_conflicts = []
+    for row_index in sorted(changed_rows):
+        record_id = (rows[row_index].get(ID_COLUMN) or "").strip()
+        key = record_id if record_id else ("row", row_index)
+        previous = by_record_id.get(key)
+        if previous is not None:
+            before = [rows[previous].get(c, "") for c in EXPORT_COLUMNS]
+            after = [rows[row_index].get(c, "") for c in EXPORT_COLUMNS]
+            if before != after and record_id not in duplicate_conflicts:
+                duplicate_conflicts.append(record_id)
+        by_record_id[key] = row_index  # keep the last occurrence
+
+    duplicates_collapsed = len(changed_rows) - len(by_record_id)
+    export_indexes = sorted(by_record_id.values())
+
+    # -------------------------------------------------- per-client summary
+    client_stats = {}
+    if CLIENT_COLUMN in context_columns:
+        tally = defaultdict(lambda: {"rows": 0, "stamped": 0, "redacted": 0, "unmatched": 0})
+        for row_index in rows_with_phone:
+            tally[(rows[row_index].get(CLIENT_COLUMN) or "").strip()]["rows"] += 1
+        for row_index in stamp_rows:
+            tally[(rows[row_index].get(CLIENT_COLUMN) or "").strip()]["stamped"] += 1
+        for row_index in redacted_rows:
+            tally[(rows[row_index].get(CLIENT_COLUMN) or "").strip()]["redacted"] += 1
+        for row_index, _, _, _ in unmatched:
+            tally[(rows[row_index].get(CLIENT_COLUMN) or "").strip()]["unmatched"] += 1
+        client_stats = dict(tally)
+
+    phone_record_ids = len({(rows[i].get(ID_COLUMN) or "").strip() for i in rows_with_phone})
 
     # ------------------------------------------------------------- outputs
     import_path = os.path.join(args.out_dir, "hubspot_import_{}{}.csv".format(file_stamp, suffix))
@@ -389,7 +597,18 @@ def main():
                     "ok" if verdict["checked"] else "not checked by API",
                 ])
 
-    credits_used = len(unique_numbers) * credits_per_number
+    unmatched_path = None
+    if unmatched:
+        unmatched_path = os.path.join(args.out_dir, "unmatched_{}{}.csv".format(file_stamp, suffix))
+        with open(unmatched_path, "w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.writer(handle)
+            writer.writerow([ID_COLUMN] + context_columns + ["column", "value", "reason"])
+            for row_index, column, value, reason in unmatched:
+                row = rows[row_index]
+                writer.writerow([row.get(ID_COLUMN, "")] + [row.get(c, "") for c in context_columns]
+                                + [column, value, reason])
+
+    credits_used = len(to_screen) * credits_per_number
     duration = (datetime.now() - run_started).total_seconds()
 
     report_path = os.path.join(args.out_dir, "report_{}{}.md".format(file_stamp, suffix))
@@ -400,11 +619,17 @@ def main():
         "cutoff": cutoff_date,
         "days": args.days,
         "screen": args.screen,
+        "stamp_all": args.stamp_all_with_phone,
+        "cache_note": cache_note,
         "is_sample": bool(args.limit_rows),
         "total_source_rows": total_source_rows,
         "rows_considered": len(rows),
         "selected": len(selected),
+        "rows_with_phone": len(rows_with_phone),
+        "phone_record_ids": phone_record_ids,
         "unique_numbers": len(unique_numbers),
+        "cache_hits": len(unique_numbers) - len(to_screen),
+        "sent_to_api": len(to_screen),
         "batch_count": len(batches),
         "credits_used": credits_used,
         "credits_remaining": credits_remaining,
@@ -416,12 +641,19 @@ def main():
         "unchecked": unchecked,
         "redacted_cells": redacted_cells,
         "redacted_rows": len(redacted_rows),
+        "rows_stamped": len(stamp_rows),
+        "stamped_without_verdict": stamped_without_verdict,
+        "rows_excluded_failed": rows_excluded_failed,
+        "duplicates_collapsed": duplicates_collapsed,
+        "duplicate_conflicts": duplicate_conflicts,
         "exported_rows": len(export_indexes),
         "skipped_non_uk": skipped_non_uk,
         "skipped_already_redacted": skipped_already_redacted,
         "failed_batches": failed_batches,
+        "client_stats": client_stats,
         "import_name": os.path.basename(import_path),
         "audit_name": os.path.basename(audit_path),
+        "unmatched_name": os.path.basename(unmatched_path) if unmatched_path else None,
         "report_name": os.path.basename(report_path),
         "duration": duration,
     })
@@ -429,15 +661,33 @@ def main():
     print("")
     print("Numbers registered (redacted): {:,}".format(len(numbers_redacted)))
     print("Phone cells redacted:          {:,}".format(redacted_cells))
+    print("Rows stamped:                  {:,} ({:,} without a live API verdict)".format(
+        len(stamp_rows), stamped_without_verdict))
+    if rows_excluded_failed:
+        print("Rows held back (failed batch): {:,}".format(rows_excluded_failed))
+    if duplicates_collapsed:
+        print("Duplicate Record ID rows:      {:,} collapsed".format(duplicates_collapsed))
+    if duplicate_conflicts:
+        print("WARNING: {} duplicate Record ID(s) differed across exported columns; last kept".format(
+            len(duplicate_conflicts)))
     print("Rows exported:                 {:,}".format(len(export_indexes)))
     print("Credits used:                  {:,}".format(credits_used))
     if failed_batches:
-        print("FAILED BATCHES:                {}".format(len(failed_batches)))
+        print("FAILED BATCHES:                {} (after retry)".format(len(failed_batches)))
+
     print("")
     print("  " + import_path)
     print("  " + audit_path)
+    if unmatched_path:
+        print("  " + unmatched_path)
     print("  " + report_path)
+
+    if failed_batches:
+        print("")
+        print("Batches are still failing after the retry pass. Do not treat this run as complete.")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

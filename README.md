@@ -23,8 +23,10 @@ A full run over ~173,000 records now takes about 95 seconds.
     +447700900123      ->  TPS07700900123
     +44 20 7946 0123   ->  TPS0 20 7946 0123
    ```
-6. Stamps **Last TPS Checked** on every row that was screened.
-7. Writes three files: the HubSpot import CSV, a per-number audit CSV, and a markdown report.
+6. Stamps **Last TPS Checked** on every row that was screened, or on every row holding a phone number if
+   `--stamp-all-with-phone` is set.
+7. Writes the HubSpot import CSV, a per-number audit CSV, a markdown report, and a CSV of any phone values it
+   could not screen.
 
 The source CSV is only ever read, never modified.
 
@@ -53,11 +55,16 @@ Environment variables of the same names override the file, if you'd rather not k
 
 ### 1. Export from HubSpot
 
-Export your contacts with exactly these columns, in any order:
+Export your contacts with these columns, in any order:
 
 ```
-Record ID, First Name, Last Name, Mobile Phone Number, Phone Number, DDI Phone Number, TPS Registered, Last TPS Checked
+Name, Record ID, Email, Client, Mobile Phone Number, Phone Number, DDI Phone Number, TPS Registered, Last TPS Checked
 ```
+
+Six of those are **required** and the script exits if any is missing: `Record ID`, the three phone
+columns, `TPS Registered`, `Last TPS Checked`. `Name`, `Email` and `Client` are optional context. They
+never reach the import file; they are used to make the unmatched-value dump readable and to break the
+report down by client. Any other columns in the export are ignored.
 
 Save it into the repo folder. The default filename the script looks for is
 `workflow-status-all-clients.csv`.
@@ -81,24 +88,102 @@ python tps_audit.py
 
 Progress prints per batch. Roughly 52 batch calls and 95 seconds for a 173,000-row export.
 
-### 4. Import back into HubSpot
+Check the exit code before going further. A non-zero exit means batches are still failing and the run is
+incomplete.
+
+### 4. Review what wasn't screened
+
+If `output/unmatched_<timestamp>.csv` was written, open it and sort by `reason` and `Client`. `already redacted`
+rows are expected. A large or clustered set of `non-UK format` rows means real UK numbers may be getting dropped
+by `normalise_uk_number()`. It needs a leading `0`, `+44`, `0044` or `44`, so a bare `7700900123` or a number
+with an extension suffix falls through. Fix the pattern and re-run if it matters; the cache makes the second
+pass cheap.
+
+### 5. Import back into HubSpot
 
 Import `output/hubspot_import_<timestamp>.csv`, mapping **Record ID** as the unique identifier. Only rows that
-were actually screened appear in the file, so nothing unchanged gets pushed.
+changed appear in the file, so nothing unchanged gets pushed.
 
 ## Options
 
 ```
 python tps_audit.py [options]
 
-  --input PATH        Source CSV (default: workflow-status-all-clients.csv)
-  --mode all|stale    all (default): screen every row.
-                      stale: only rows last checked more than --days ago, or never.
-  --days N            Staleness window for --mode stale (default: 28)
-  --limit-rows N      Process only the first N rows, for validation runs
-  --out-dir DIR       Where to write output (default: output)
-  --screen b|t|c      b = TPS and CTPS (default), t = TPS only, c = CTPS only
+  --input PATH             Source CSV (default: workflow-status-all-clients.csv)
+  --mode all|stale         all (default): screen every row.
+                           stale: only rows last checked more than --days ago, or never.
+  --days N                 Staleness window for --mode stale (default: 28)
+  --limit-rows N           Process only the first N rows, for validation runs
+  --out-dir DIR            Where to write output (default: output)
+  --screen b|t|c           b = TPS and CTPS (default), t = TPS only, c = CTPS only
+  --stamp-all-with-phone   Stamp Last TPS Checked on every row holding a phone value,
+                           including non-UK formats and cells already redacted
+  --cache PATH             Verdict cache (default: <out-dir>/verdict_cache.json)
+  --ignore-cache           Don't read the cache; still write it
+  --no-cache               Don't read or write the cache at all
+  --cache-max-age-hours N  Ignore a cache older than this (default: 24)
 ```
+
+The script exits **non-zero** if any batch is still failing after the automatic retry pass. Check the
+exit code before importing.
+
+### `--stamp-all-with-phone`
+
+By default only rows where the API returned a live verdict get a new `Last TPS Checked` date. That
+leaves out rows whose only phone values are non-UK format, or already `TPS - REDACTED`, so those get
+re-screened every month.
+
+With the flag, every row holding a phone value is stamped and exported, screened or not. Rows with no
+phone value at all are still left alone, and so are rows whose numbers sat in a **failed** batch: a
+network blip must never write a check date. The report gives you the honest count under
+"stamped without a live API verdict".
+
+Use it when you deliberately want to reset the clock across the whole database. Don't use it for the
+routine monthly run, because it puts a check date on numbers nobody checked.
+
+### Cache and resuming
+
+Verdicts are written to `output/verdict_cache.json` after every successful batch. Re-run after an
+interruption and the numbers already screened are answered from the cache instead of the API, so only
+the remaining batches cost credits. The cache is ignored if it was written for a different `--screen`
+value or is older than `--cache-max-age-hours` (24 by default), so last month's file can never leak
+into a fresh audit. The report records which of those applied.
+
+## `recover_uk_numbers.py`
+
+A companion script for UK numbers stored without their leading zero. Some contacts carry a phone value
+as bare 10 digits in US display format, `(770) 090-0123`, which is what a UK number looks like once
+something upstream has stripped the `0`. `normalise_uk_number()` skips those, so they never get
+screened.
+
+This script restores the leading `0`, screens the result, and applies the normal redaction. It is
+narrow on purpose: only values that would be a valid UK national number with a `0` in front, and only
+on contacts whose email is on a UK domain.
+
+```bash
+python recover_uk_numbers.py \
+  --unmatched output/unmatched_<ts>.csv \
+  --import-csv output/hubspot_import_<ts>.csv
+```
+
+It reads the previous run's own outputs, so the state it edits already includes that run's redactions.
+`--dry-run` screens and reports without writing an import. `--all-domains` drops the email filter,
+which widens the net a long way and is much riskier.
+
+Three files come out: a **delta** import of only the affected contacts, a **merged** full import with
+the redactions folded in, and a **rollback** CSV of pre-change values. Import the merged file *instead
+of* the main one if you have not imported yet; import the delta *after* the main one if you have.
+
+Runs chain. Point `--import-csv` at the previous run's merged file and the new merged file carries
+both sets of changes, so you end up with one import rather than a stack of deltas. Verdicts are cached
+in `verdict_cache_recovery.json`, so a second pass only pays for numbers the first one didn't screen.
+
+**The caveat that matters.** A bare 10-digit value has no country code, so a US number and a UK number
+missing its leading `0` are identical from the digits alone. `(212) 555-1234` becomes a valid-looking
+London number if you prepend a `0`. The UK email-domain filter is a heuristic, not proof, and a wrong
+call redacts a working number. That is what the rollback file is for. A useful corroboration: on the
+August 2026 run, 75 of 1,528 recovered numbers came back TPS-registered, a 4.9% hit rate consistent
+with genuine UK mobiles. Random US numbers would not match the UK register at that rate.
 
 ### Why `all` is the default
 
@@ -106,24 +191,30 @@ python tps_audit.py [options]
 records. On the August 2026 run, rows HubSpot claimed were checked within the last 28 days still turned up
 registered numbers at a **1.9%** rate, against **0.065%** for genuinely stale rows. It should run the other way
 round, since stale numbers have had far longer to register, so something is writing a check date onto records
-that were never screened. Until that's traced, screen everything. Credits are not the constraint under our
-current agreement.
+that were never screened. Until that's traced, screen everything.
+
+That advice was written when credits were free. From 1 September 2026 they are billed, so `stale` becomes worth
+revisiting. Trace the bad check dates first: the August 2026 sweep below is a known contributor, but it does not
+explain the rates measured before it.
 
 ## Output
 
-All three files are written to `output/` and stamped with the run time.
+Everything is written to `output/`. All but the cache are stamped with the run time.
 
 | File | Contents |
 |---|---|
-| `hubspot_import_<ts>.csv` | Record ID, the three phone columns, TPS Registered, Last TPS Checked. Screened rows only. This is the import file. |
+| `hubspot_import_<ts>.csv` | Record ID, the three phone columns, TPS Registered, Last TPS Checked. Changed rows only, deduplicated by Record ID. This is the import file. |
 | `audit_<ts>.csv` | Every unique number screened, with its tps / ctps / checked flags, how many rows it appeared on, and whether it was redacted. |
-| `report_<ts>.md` | Run summary: records processed, unique numbers, credits used, registrations found broken down by register, rows exported, anything skipped or failed. |
+| `unmatched_<ts>.csv` | Every phone value that was **not** screened, with Record ID, Name, Email, Client and a reason (`non-UK format` or `already redacted`). Only written when there is at least one. |
+| `report_<ts>.md` | Run summary: records processed, unique numbers, credits used, registrations found broken down by register, date-stamping counts, a per-client breakdown, rows exported, anything skipped or failed. |
+| `verdict_cache.json` | Not timestamped. Rolling cache of screened numbers, used to resume an interrupted run. |
 
 ## Notes and gotchas
 
-- **Credits.** TPS and CTPS together cost 2 credits per number, so a full run is roughly 103,000 credits. We're
-  on an unlimited-usage agreement subject to fair use, but the report records the figure every run so we can
-  evidence consumption.
+- **Credits.** TPS and CTPS together cost 2 credits per number, so a full run is roughly 103,000 credits. The
+  report records the figure every run. From 1 September 2026 Selectabase charges a royalty per check, so that
+  number is now a cost, not just a statistic. Numbers answered from the cache don't count towards it. Consider
+  `--mode stale` with a wide `--days` window, or `--screen t`, if the monthly bill needs bringing down.
 - **Idempotent.** Re-running over an already-processed file is safe. Cells starting with `TPS` are skipped and
   tokens are never duplicated in TPS Registered.
 - **`Last TPS Checked` is a date-only HubSpot property.** The time component you see in exports (`00:00`,
@@ -132,9 +223,19 @@ All three files are written to `output/` and stamped with the run time.
   will record the following UK date.
 - **Legacy rows.** Some records carry a `TPS - REDACTED` value with a blank TPS Registered, from before the
   number was captured alongside the redaction. The script leaves these alone; it doesn't create new ones.
-- **Failed batches** are retried three times with backoff. Anything still failing is listed in the report, and
-  its numbers are treated as unscreened, so those rows stay out of the import rather than getting a misleading
-  check date. Re-run to pick them up.
+- **Failed batches** are retried three times with backoff, then the whole failed set gets one more pass ten
+  seconds later. Anything still failing is listed in the report and the script exits non-zero. Its numbers are
+  treated as unscreened, so those rows stay out of the import rather than getting a misleading check date, and
+  that holds even under `--stamp-all-with-phone`. Re-run to pick them up; the cache means you only pay for the
+  batches that failed.
+- **Duplicate Record IDs.** A per-client export can list the same contact more than once. The import file keeps
+  the last occurrence of each Record ID and the report says how many rows collapsed. If two rows share a Record
+  ID but disagree on the exported columns, the report names them, and you should look before importing.
+- **August 2026 was a deliberate exception.** Selectabase began charging a per-check royalty from 1 September
+  2026, so the final run under the unlimited agreement was done with `--stamp-all-with-phone` to reset
+  `Last TPS Checked` across every contact holding a phone number. That means some records carry an August 2026
+  check date for a number the API never saw. Read the paragraph above about `stale` mode with that in mind: it
+  is a known, one-off cause, not the underlying bug that paragraph describes.
 - **Never commit the export CSV.** It's contact data. `*.csv` and `output/` are gitignored.
 
 ## API reference
