@@ -9,23 +9,28 @@ A full run over ~173,000 records now takes about 95 seconds.
 
 ## What it does
 
-1. Reads the HubSpot contact export CSV.
-2. Picks out UK numbers from **Mobile Phone Number**, **Phone Number**, and **DDI Phone Number**. Anything that
-   isn't UK (other country codes, US-style bracketed numbers) is skipped, as is anything already redacted.
-3. Deduplicates numbers, so a number appearing on 40 records is only screened once.
-4. Screens them against Selectabase EasyCheck in batches of 1,000, checking TPS and CTPS together.
-5. For any number registered on **either** register:
+1. Reads the HubSpot contact export CSV. With `--mode due`, keeps only rows whose last check will have
+   expired by the next run (see "Due mode").
+2. Picks out UK numbers (leading `0`, `+44`, `0044` or `44`) from **Mobile Phone Number**, **Phone Number**,
+   and **DDI Phone Number**. Anything that isn't UK (other country codes, US-style bracketed numbers) is
+   skipped, as is anything already redacted. A cell holding two numbers (`020 7017 5000 / 020 7017 5432`) has
+   each one screened, and the cell is redacted if either is registered.
+3. A number already recorded in that contact's **TPS Registered** but written back into a phone field since is
+   redacted again straight away, without spending credits on it.
+4. Deduplicates numbers, so a number appearing on 40 records is only screened once.
+5. Screens them against Selectabase EasyCheck in batches of 1,000, checking TPS and CTPS together.
+6. For any number registered on **either** register:
    - the phone cell becomes the literal string `TPS - REDACTED`
    - the number is appended to **TPS Registered** as `TPS` + the original value with `+44` swapped for `0`,
      spacing preserved, multiples joined with `; `
 
    ```
     +447700900123      ->  TPS07700900123
-    +44 20 7946 0123   ->  TPS0 20 7946 0123
+    +44 20 7946 0123   ->  TPS020 7946 0123
    ```
-6. Stamps **Last TPS Checked** on every row that was screened, or on every row holding a phone number if
+7. Stamps **Last TPS Checked** on every row that was screened, or on every row holding a phone number if
    `--stamp-all-with-phone` is set.
-7. Writes the HubSpot import CSV, a per-number audit CSV, a markdown report, and a CSV of any phone values it
+8. Writes the HubSpot import CSV, a per-number audit CSV, a markdown report, and a CSV of any phone values it
    could not screen.
 
 The source CSV is only ever read, never modified.
@@ -41,7 +46,7 @@ pip install -r requirements.txt
 ```
 
 Create a `.env` file in the repo root with the Selectabase **API** credentials. These are not the same as the
-Selectabase website login — request them from Selectabase on 01304 383838 or sales@selectabase.co.uk.
+Selectabase website login. Request them from Selectabase on 01304 383838 or sales@selectabase.co.uk.
 
 ```
 SELECTABASE_API_USERNAME=your.name@punchb2b.com
@@ -83,8 +88,11 @@ and the report totals reconcile.
 ### 3. Run the full audit
 
 ```bash
-python tps_audit.py
+python tps_audit.py --input tps-audit-all-clients.csv --mode due
 ```
+
+`--mode due` checks only rows whose last check expires before the next run. On a 28-day cycle that is nearly
+everything; see "Due mode". The report shows how many rows were skipped as still valid.
 
 Progress prints per batch. Roughly 52 batch calls and 95 seconds for a 173,000-row export.
 
@@ -110,9 +118,10 @@ changed appear in the file, so nothing unchanged gets pushed.
 python tps_audit.py [options]
 
   --input PATH             Source CSV (default: workflow-status-all-clients.csv)
-  --mode all               all (default): screen every row.
-                           stale is temporarily disabled; see "Why stale mode is disabled".
-  --days N                 Staleness window for --mode stale (unused while it is disabled)
+  --mode all|due           all (default): screen every row.
+                           due: only rows whose last check expires before the next run
+  --validity-days N        How long a check stays valid, for --mode due (default: 28)
+  --next-run-days N        Days until the next audit run, for --mode due (default: 28)
   --limit-rows N           Process only the first N rows, for validation runs
   --out-dir DIR            Where to write output (default: output)
   --screen b|t|c           b = TPS and CTPS (default), t = TPS only, c = CTPS only
@@ -185,10 +194,22 @@ call redacts a working number. That is what the rollback file is for. A useful c
 August 2026 run, 75 of 1,528 recovered numbers came back TPS-registered, a 4.9% hit rate consistent
 with genuine UK mobiles. Random US numbers would not match the UK register at that rate.
 
-### Why stale mode is disabled
+### Due mode
 
-`stale` mode exists for the original brief: skip anything checked in the last 28 days. It is switched off for
-now, and `--mode stale` exits with an error, because it trusts `Last TPS Checked` and that date is not reliable.
+A check is valid for `--validity-days` (28). A row is **due** when its last check would expire before the next
+run, `--next-run-days` from today (28). That works out as: last checked before
+`today + next-run-days - validity-days`. Blank, unparseable and future-dated `Last TPS Checked` values are
+always due.
+
+**With both at 28, every row last checked before today is due.** A number checked 10 days ago expires in 18
+days, before the next run in 28, so it has to be checked now. On a 28-day cycle the filter saves nothing on a
+normal run. It only skips rows already checked today, which makes a same-day re-run cheap. Credits drop only
+when the next run is sooner: with `--next-run-days 7`, rows checked in the last 21 days are skipped. Running
+more often doesn't lower the monthly total, though, because each number still gets checked at least every
+28 days.
+
+This replaces the old `stale` mode, which was disabled because it skipped anything checked in the last 28 days
+and trusted `Last TPS Checked` to do it:
 
 - On the August 2026 run, rows HubSpot claimed were checked within the last 28 days still turned up registered
   numbers at a **1.9%** rate, against **0.065%** for genuinely stale rows.
@@ -196,11 +217,12 @@ now, and `--mode stale` exits with an error, because it trusts `Last TPS Checked
   `13:00`, although this script did not run in that window. Those rows came back **8.3%** registered and
   held 676 of the month's 720 new registrations. Rows this script checked on 28 August came back 0.08%.
   A stale run the same day found 2 registrations; the full run found 720.
-- `is_stale()` treats a row as stale only when it was checked *more than* `--days` ago, so on a 28-day cycle
-  rows checked exactly 28 days earlier are skipped until the following run.
+- In October 2026 the same pattern was still running: new contacts get a `Last TPS Checked` of `12:00 UTC`
+  on the day they are created, with numbers left unredacted.
 
-Re-enable it once the process writing those September dates has been found and stopped, and the cut-off
-comparison has been fixed with some headroom (e.g. `--days 21`). Until then, screen everything.
+Due mode trusts the date much less, because a stamp only exempts a row if it is still valid on the next
+run's date. A stamp from that outside process written on the day of the audit is still skipped, though.
+Export and run early in the day, or use `--mode all`, until that process is found.
 
 ## Output
 
@@ -226,11 +248,11 @@ Everything is written to `output/`. All but the cache are stamped with the run t
   `00…` strings and screened as the wrong number while their rows still got a check date; 301 cells in the
   September export were affected. Anything that still normalises to `00…` is treated as non-UK format.
 - **Idempotent.** Re-running over an already-processed file is safe. Cells starting with `TPS` are skipped and
-  tokens are never duplicated in TPS Registered.
-- **`Last TPS Checked` is a date-only HubSpot property.** The time component you see in exports (`00:00`,
-  `01:00`, `13:00`) is midnight or noon UTC rendered in UK time, not a real check time. The time the script
-  writes is discarded on import. If you're in a timezone ahead of the UK, a run shortly before local midnight
-  will record the following UK date.
+  a number is never recorded twice in TPS Registered, whatever its spacing.
+- **`Last TPS Checked` is a datetime HubSpot property.** The script writes your local time, and HubSpot reads
+  it as UK time on import, so a run from a timezone ahead of the UK lands an hour or two late. Due mode
+  compares dates only, so this matters only for a run shortly before local midnight, which can record the
+  following UK date.
 - **Legacy rows.** Some records carry a `TPS - REDACTED` value with a blank TPS Registered, from before the
   number was captured alongside the redaction. The script leaves these alone; it doesn't create new ones.
 - **Failed batches** are retried three times with backoff, then the whole failed set gets one more pass ten
@@ -244,8 +266,8 @@ Everything is written to `output/`. All but the cache are stamped with the run t
 - **August 2026 was a deliberate exception.** Selectabase began charging a per-check royalty from 1 September
   2026, so the final run under the unlimited agreement was done with `--stamp-all-with-phone` to reset
   `Last TPS Checked` across every contact holding a phone number. That means some records carry an August 2026
-  check date for a number the API never saw. It is a known, one-off cause, and a second reason stale mode stays
-  off: see "Why stale mode is disabled".
+  check date for a number the API never saw. It is a known, one-off cause. See "Due mode" for why the dates
+  are trusted as little as possible.
 - **Never commit the export CSV.** It's contact data. `*.csv` and `output/` are gitignored.
 
 ## API reference

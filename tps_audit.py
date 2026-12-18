@@ -36,6 +36,9 @@ CONTEXT_COLUMNS = ["Name", "Email", "Client"]
 CLIENT_COLUMN = "Client"
 
 REDACTED_PLACEHOLDER = "TPS - REDACTED"
+
+# Separators seen between two numbers in one cell: "/", ",", ";", "&", "or".
+PHONE_SEPARATORS = re.compile(r"\s*(?:/|,|;|&|\bor\b)\s*", re.IGNORECASE)
 TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M"
 
 csv.field_size_limit(10 * 1024 * 1024)
@@ -127,14 +130,46 @@ def redaction_token(raw):
     return "TPS" + value
 
 
-def is_stale(row, cutoff_date):
+def split_phone_cell(raw):
+    """Split a cell holding several numbers ("020 7017 5000 / 020 7017 5432").
+
+    Extensions ("+44 20 7946 0123 x45") are left whole; normalise_uk_number
+    already truncates them away.
+    """
+    value = (raw or "").strip()
+    parts = [p.strip() for p in PHONE_SEPARATORS.split(value) if p.strip()]
+    return parts or [value]
+
+
+def known_registered(row):
+    """Numbers this row's TPS Registered column already records as registered."""
+    known = set()
+    for token in (row.get(TPS_COLUMN) or "").split(";"):
+        token = token.strip()
+        if token.upper().startswith("TPS"):
+            number = normalise_uk_number(token[3:])
+            if number:
+                known.add(number)
+    return known
+
+
+def is_due(row, cutoff_date, today):
+    """True when the row's last check will not still be valid on the next run.
+
+    A check made on day D is valid until D + validity days, so the row is due
+    when that falls before the next run: checked < next run - validity, which
+    is cutoff_date. Blank, unparseable and future dates are always due.
+    """
     value = (row.get(DATE_COLUMN) or "").strip()
     if not value:
         return True
     try:
         checked = datetime.strptime(value[:10], "%Y-%m-%d").date()
     except ValueError:
-        # Unparseable date: treat as stale rather than silently skipping the row.
+        # Unparseable date: treat as due rather than silently skipping the row.
+        return True
+    if checked > today:
+        # Nobody can have checked a number in the future; don't trust the date.
         return True
     return checked < cutoff_date
 
@@ -261,8 +296,10 @@ def write_report(path, ctx):
     add("**Run:** " + ctx["timestamp"])
     add("**Input:** `" + ctx["input_name"] + "`")
     mode_line = "**Mode:** `" + ctx["mode"] + "`"
-    if ctx["mode"] == "stale":
-        mode_line += " (cutoff {}, {} days)".format(ctx["cutoff"], ctx["days"])
+    if ctx["mode"] == "due":
+        mode_line += (" (checks valid {} days, next run in {} days: rows last checked before {} "
+                      "or with a blank, unparseable or future date)").format(
+            ctx["validity_days"], ctx["next_run_days"], ctx["cutoff"])
     add(mode_line)
     screen_label = {"b": "TPS and CTPS", "t": "TPS only", "c": "CTPS only"}[ctx["screen"]]
     add("**Screen:** `" + ctx["screen"] + "` (" + screen_label + ")")
@@ -279,6 +316,9 @@ def write_report(path, ctx):
     add("| Records exported from HubSpot (rows in source CSV) | {:,} |".format(ctx["total_source_rows"]))
     add("| Rows considered this run | {:,} |".format(ctx["rows_considered"]))
     add("| Rows selected by mode | {:,} |".format(ctx["selected"]))
+    if ctx["mode"] == "due":
+        add("| - rows skipped, last check still valid at the next run | {:,} |".format(
+            ctx["rows_considered"] - ctx["selected"]))
     add("| Rows with at least one phone value | {:,} |".format(ctx["rows_with_phone"]))
     add("| - distinct Record IDs among them | {:,} |".format(ctx["phone_record_ids"]))
     add("| Unique UK phone numbers screened | {:,} |".format(ctx["unique_numbers"]))
@@ -299,6 +339,8 @@ def write_report(path, ctx):
     add("| - registered on both | {:,} |".format(ctx["both"]))
     add("| Numbers clean (not registered) | {:,} |".format(ctx["clean"]))
     add("| Numbers not checked by the API | {:,} |".format(ctx["unchecked"]))
+    add("| Cells holding a number already in TPS Registered, redacted without a check | {:,} |".format(
+        ctx["known_redacted_cells"]))
     add("| Phone cells redacted | {:,} |".format(ctx["redacted_cells"]))
     add("| Rows with at least one redaction | {:,} |".format(ctx["redacted_rows"]))
     add("")
@@ -370,9 +412,14 @@ def write_report(path, ctx):
 def main():
     parser = argparse.ArgumentParser(description="Monthly TPS/CTPS audit against the Selectabase API.")
     parser.add_argument("--input", default="workflow-status-all-clients.csv")
-    parser.add_argument("--mode", choices=["all", "stale"], default="all",
-                        help="all (default): screen every row. stale: temporarily disabled.")
-    parser.add_argument("--days", type=int, default=28)
+    parser.add_argument("--mode", choices=["all", "due"], default="all",
+                        help="all (default): screen every row. due: only rows whose last check "
+                             "will have expired by the next run.")
+    parser.add_argument("--validity-days", type=int, default=28,
+                        help="How long a check stays valid (default: 28).")
+    parser.add_argument("--next-run-days", type=int, default=28,
+                        help="Days until the next audit run (default: 28). With both at 28, "
+                             "every row last checked before today is due.")
     parser.add_argument("--limit-rows", type=int, default=None,
                         help="Process only the first N data rows (validation run).")
     parser.add_argument("--out-dir", default="output")
@@ -392,13 +439,6 @@ def main():
                         help="Ignore a cache older than this (default: 24).")
     args = parser.parse_args()
 
-    # Temporarily disabled. Stale mode trusts Last TPS Checked, and in September 2026
-    # something outside this script stamped ~21,500 rows that were never screened.
-    # It also skips rows checked exactly --days ago. Re-enable once both are fixed.
-    if args.mode == "stale":
-        sys.exit("--mode stale is temporarily disabled: Last TPS Checked cannot be trusted yet. "
-                 "Run with --mode all (the default). See README, 'Why stale mode is disabled'.")
-
     input_path = os.path.abspath(args.input)
     env_path = os.path.join(os.path.dirname(input_path), ".env")
     username, api_key = load_credentials(env_path)
@@ -409,7 +449,8 @@ def main():
     suffix = "_sample" if args.limit_rows else ""
     os.makedirs(args.out_dir, exist_ok=True)
 
-    cutoff_date = (run_started - timedelta(days=args.days)).date()
+    today = run_started.date()
+    cutoff_date = today + timedelta(days=args.next_run_days - args.validity_days)
     cache_path = None if args.no_cache else (args.cache or os.path.join(args.out_dir, "verdict_cache.json"))
 
     # ---------------------------------------------------------------- read
@@ -428,10 +469,11 @@ def main():
 
     # ------------------------------------------------------------- select
     selected = [i for i, row in enumerate(rows)
-                if args.mode == "all" or is_stale(row, cutoff_date)]
+                if args.mode == "all" or is_due(row, cutoff_date, today)]
 
     # ---------------------------------------------------- collect numbers
-    number_index = defaultdict(list)  # number -> [(row_index, column)]
+    number_index = defaultdict(list)  # number -> [(row_index, column, raw part)]
+    known_hits = []  # (row_index, column, raw part) already recorded in TPS Registered
     rows_with_phone = set()
     unmatched = []  # (row_index, column, raw value, reason)
     skipped_non_uk = 0
@@ -439,6 +481,7 @@ def main():
 
     for i in selected:
         row = rows[i]
+        known = known_registered(row)
         for column in PHONE_COLUMNS:
             value = (row.get(column) or "").strip()
             if not value:
@@ -448,12 +491,17 @@ def main():
                 skipped_already_redacted += 1
                 unmatched.append((i, column, value, "already redacted"))
                 continue
-            number = normalise_uk_number(value)
-            if number is None:
+            uk_parts = [(part, normalise_uk_number(part)) for part in split_phone_cell(value)]
+            uk_parts = [(part, number) for part, number in uk_parts if number]
+            if not uk_parts:
                 skipped_non_uk += 1
                 unmatched.append((i, column, value, "non-UK format"))
                 continue
-            number_index[number].append((i, column))
+            for part, number in uk_parts:
+                if number in known:
+                    known_hits.append((i, column, part))
+                else:
+                    number_index[number].append((i, column, part))
 
     unique_numbers = sorted(number_index)
 
@@ -473,7 +521,8 @@ def main():
     print("Source rows: {:,}".format(total_source_rows))
     if args.limit_rows:
         print("Limited to first {:,} rows".format(len(rows)))
-    print("Mode: " + args.mode + (" (cutoff {})".format(cutoff_date) if args.mode == "stale" else ""))
+    print("Mode: " + args.mode + (" (rows last checked before {})".format(cutoff_date)
+                                  if args.mode == "due" else ""))
     print("Rows selected: {:,}".format(len(selected)))
     print("Rows with a phone value: {:,}".format(len(rows_with_phone)))
     print("Date stamping: " + ("every row with a phone value" if args.stamp_all_with_phone
@@ -501,7 +550,7 @@ def main():
     failed_numbers = set()
     for failure in failed_batches:
         failed_numbers.update(batches[failure["batch"] - 1])
-    failed_rows = {i for n in failed_numbers for i, _ in number_index.get(n, [])}
+    failed_rows = {i for n in failed_numbers for i, _, _ in number_index.get(n, [])}
 
     # --------------------------------------------------------------- apply
     screened_rows = set()
@@ -510,6 +559,36 @@ def main():
     numbers_redacted = set()
     tps_only = ctps_only = both = clean = unchecked = 0
 
+    def redact(row_index, column, part):
+        """Redact a cell and record the registered part in TPS Registered.
+
+        Returns True if the cell was not already redacted, so a cell holding two
+        registered numbers counts once.
+        """
+        row = rows[row_index]
+        newly = row.get(column) != REDACTED_PLACEHOLDER
+        row[column] = REDACTED_PLACEHOLDER
+
+        # Compare by number, not text: "TPS07700900123" and "TPS07700 900123"
+        # are the same registration.
+        if normalise_uk_number(part) not in known_registered(row):
+            token = redaction_token(part)
+            existing = (row.get(TPS_COLUMN) or "").strip()
+            parts = [p.strip() for p in existing.split(";") if p.strip()] if existing else []
+            parts.append(token)
+            row[TPS_COLUMN] = "; ".join(parts)
+
+        redacted_rows.add(row_index)
+        return newly
+
+    # Numbers this contact was already redacted for, written back into a phone
+    # field since. They are not re-screened; they are suppressed straight away.
+    known_redacted_cells = 0
+    for row_index, column, part in known_hits:
+        if redact(row_index, column, part):
+            known_redacted_cells += 1
+            redacted_cells += 1
+
     for number in unique_numbers:
         verdict = verdicts.get(number)
         if not verdict or not verdict["checked"]:
@@ -517,7 +596,7 @@ def main():
             continue
 
         hits = number_index[number]
-        for row_index, _ in hits:
+        for row_index, _, _ in hits:
             screened_rows.add(row_index)
 
         if verdict["tps"] and verdict["ctps"]:
@@ -531,19 +610,9 @@ def main():
             continue
 
         numbers_redacted.add(number)
-        for row_index, column in hits:
-            row = rows[row_index]
-            token = redaction_token(row.get(column))
-            row[column] = REDACTED_PLACEHOLDER
-
-            existing = (row.get(TPS_COLUMN) or "").strip()
-            parts = [p.strip() for p in existing.split(";") if p.strip()] if existing else []
-            if token not in parts:
-                parts.append(token)
-            row[TPS_COLUMN] = "; ".join(parts)
-
-            redacted_cells += 1
-            redacted_rows.add(row_index)
+        for row_index, column, part in hits:
+            if redact(row_index, column, part):
+                redacted_cells += 1
 
     # ----------------------------------------------------------- date stamp
     # A failed batch must never produce a check date, whatever the stamping mode.
@@ -608,7 +677,7 @@ def main():
         writer.writerow(["number", "tps", "ctps", "checked", "row_hits", "redacted", "status"])
         for number in unique_numbers:
             verdict = verdicts.get(number)
-            hits = len(set(r for r, _ in number_index[number]))
+            hits = len(set(r for r, _, _ in number_index[number]))
             if not verdict:
                 writer.writerow([number, "", "", "", hits, "", "no result"])
             else:
@@ -638,7 +707,9 @@ def main():
         "input_name": os.path.basename(input_path),
         "mode": args.mode,
         "cutoff": cutoff_date,
-        "days": args.days,
+        "validity_days": args.validity_days,
+        "next_run_days": args.next_run_days,
+        "known_redacted_cells": known_redacted_cells,
         "screen": args.screen,
         "stamp_all": args.stamp_all_with_phone,
         "cache_note": cache_note,
